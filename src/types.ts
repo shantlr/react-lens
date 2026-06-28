@@ -15,6 +15,7 @@ export type ComponentSnapshot = {
   id: string;
   name: string;
   props: Record<string, unknown>;
+  hookChanges?: HookChange[];
   depth: number;
   parentId: string | null;
   actualDuration?: number;
@@ -42,7 +43,20 @@ export type ComponentSource = {
   columnNumber?: number;
 };
 
-export type RenderCause = 'initial-render' | 'props-changed' | 'parent-rendered';
+export type RenderCause = 'initial-render' | 'props-changed' | 'state-changed' | 'external-store-changed' | 'parent-rendered';
+
+export type HookKind = 'state' | 'external-store';
+
+export type HookChange = {
+  index: number;
+  kindIndex: number;
+  kind: HookKind;
+  hookType?: string;
+  source?: string;
+  identity?: string;
+  previous: unknown;
+  current: unknown;
+};
 
 export type PropChange = {
   name: string;

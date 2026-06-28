@@ -43,6 +43,36 @@ describe('diffSnapshots', () => {
     expect(diffSnapshots(previous, current)).toEqual([]);
   });
 
+  it('marks changed state hooks without prop changes', () => {
+    const current = [{ ...base, hookChanges: [{ index: 0, kindIndex: 1, kind: 'state' as const, previous: 1, current: 2 }] }];
+
+    expect(diffSnapshots([{ ...base }], current)).toEqual([
+      {
+        ...base,
+        hookChanges: [{ index: 0, kindIndex: 1, kind: 'state', previous: 1, current: 2 }],
+        changedProps: [],
+        propChanges: [],
+        cause: 'state-changed',
+        renderCount: 1,
+      },
+    ]);
+  });
+
+  it('marks changed external store hooks without prop changes', () => {
+    const current = [{ ...base, hookChanges: [{ index: 1, kindIndex: 1, kind: 'external-store' as const, previous: 'a', current: 'b' }] }];
+
+    expect(diffSnapshots([{ ...base }], current)).toEqual([
+      {
+        ...base,
+        hookChanges: [{ index: 1, kindIndex: 1, kind: 'external-store', previous: 'a', current: 'b' }],
+        changedProps: [],
+        propChanges: [],
+        cause: 'external-store-changed',
+        renderCount: 1,
+      },
+    ]);
+  });
+
   it('drops unchanged parents and siblings for changed descendants', () => {
     const parent = { ...base, id: 'Parent:0', name: 'Parent', props: { count: 1 } };
     const child = { ...base, id: 'Child:1', name: 'Child', props: { value: 1 }, depth: 1, parentId: 'Parent:0' };

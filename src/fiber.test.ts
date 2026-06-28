@@ -56,6 +56,63 @@ describe('collectRenderedFibers', () => {
     });
   });
 
+  it('collects changed state hook values', () => {
+    function App() {}
+
+    const previousHook = { memoizedState: 1, queue: { dispatch() {} }, next: null };
+    const currentHook = { memoizedState: 2, queue: { dispatch() {} }, next: null };
+    const previous = { type: App, memoizedProps: {}, memoizedState: previousHook, child: null, sibling: null };
+    const app = { type: App, memoizedProps: {}, memoizedState: currentHook, alternate: previous, flags: 1, _debugHookTypes: ['State'], child: null, sibling: null };
+    const root = { current: { child: app } };
+
+    expect(collectRenderedFibers(root)[0].hookChanges).toEqual([
+      { index: 0, kindIndex: 1, kind: 'state', hookType: 'State', previous: 1, current: 2 },
+    ]);
+  });
+
+  it('does not collect subtree-only parents as self renders', () => {
+    function Parent() {}
+    function Child() {}
+
+    const previousParent = { type: Parent, memoizedProps: {}, child: null, sibling: null };
+    const previousChild = { type: Child, memoizedProps: { count: 1 }, child: null, sibling: null };
+    const child = { type: Child, memoizedProps: { count: 2 }, alternate: previousChild, flags: 1, child: null, sibling: null };
+    const parent = { type: Parent, memoizedProps: {}, alternate: previousParent, subtreeFlags: 1, child, sibling: null };
+    const root = { current: { child: parent } };
+
+    expect(collectRenderedFibers(root).map((snapshot) => snapshot.name)).toEqual(['Child']);
+  });
+
+  it('collects changed external store hook values', () => {
+    function App() {}
+
+    function readStore() {}
+
+    const previousHook = { memoizedState: 'closed', queue: { getSnapshot: readStore }, next: null };
+    const currentHook = { memoizedState: 'open', queue: { getSnapshot: readStore }, next: null };
+    const previous = { type: App, memoizedProps: {}, memoizedState: previousHook, child: null, sibling: null };
+    const app = { type: App, memoizedProps: {}, memoizedState: currentHook, alternate: previous, flags: 1, _debugHookTypes: ['SyncExternalStore'], child: null, sibling: null };
+    const root = { current: { child: app } };
+
+    expect(collectRenderedFibers(root)[0].hookChanges).toEqual([
+      { index: 0, kindIndex: 1, kind: 'external-store', hookType: 'SyncExternalStore', source: 'readStore', identity: 'store:1', previous: 'closed', current: 'open' },
+    ]);
+  });
+
+  it('does not report external store when hook type disagrees with queue metadata', () => {
+    function App() {}
+
+    function getVersion() {}
+
+    const previousHook = { memoizedState: 4, queue: { getSnapshot: getVersion }, next: null };
+    const currentHook = { memoizedState: 5, queue: { getSnapshot: getVersion }, next: null };
+    const previous = { type: App, memoizedProps: {}, memoizedState: previousHook, child: null, sibling: null };
+    const app = { type: App, memoizedProps: {}, memoizedState: currentHook, alternate: previous, flags: 1, _debugHookTypes: ['Memo'], child: null, sibling: null };
+    const root = { current: { child: app } };
+
+    expect(collectRenderedFibers(root)[0].hookChanges).toBeUndefined();
+  });
+
   it('skips React Lens overlay components', () => {
     function Overlay() {}
 

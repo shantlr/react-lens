@@ -15,8 +15,10 @@ export function diffSnapshots(previous: ComponentSnapshot[], current: ComponentS
 
     const propChanges = getPropChanges(previousSnapshot.props, snapshot.props);
     const changedProps = propChanges.map((change) => change.name);
+    const hookChanges = snapshot.hookChanges ?? [];
+    const hookChangesProp = hookChanges.length > 0 ? { hookChanges } : {};
 
-    if (changedProps.length === 0) {
+    if (changedProps.length === 0 && hookChanges.length === 0) {
       continue;
     }
 
@@ -27,12 +29,25 @@ export function diffSnapshots(previous: ComponentSnapshot[], current: ComponentS
       ...snapshot,
       changedProps,
       propChanges,
-      cause: 'props-changed',
+      ...hookChangesProp,
+      cause: getRenderCause(changedProps, hookChanges),
       renderCount,
     });
   }
 
   return events;
+}
+
+function getRenderCause(changedProps: string[], hookChanges: NonNullable<RenderEvent['hookChanges']>): RenderEvent['cause'] {
+  if (changedProps.length > 0) {
+    return 'props-changed';
+  }
+
+  if (hookChanges.some((change) => change.kind === 'external-store')) {
+    return 'external-store-changed';
+  }
+
+  return 'state-changed';
 }
 
 export function resetDiffStateForTests(): void {

@@ -6,6 +6,7 @@ import type { RenderEvent } from './types';
 
 type OverlayState = {
   batches: ChangeBatch[];
+  userEvents: UserEvent[];
   trackingEnabled: boolean;
   highlightEnabled: boolean;
   onTrackingChange?: (enabled: boolean) => void;
@@ -26,6 +27,19 @@ type UserAction = {
   timestamp: number;
 };
 
+type UserEventKind = 'click' | 'focus' | 'blur';
+
+type UserEvent = UserAction & {
+  id: string;
+  sequence: number;
+  kind: UserEventKind;
+  time: string;
+};
+
+type LogItem =
+  | { id: string; kind: 'commit'; timestamp: number; time: string; batch: ChangeBatch }
+  | { id: string; kind: 'user-event'; timestamp: number; time: string; event: UserEvent };
+
 type OverlaySize = 's' | 'm' | 'l';
 
 type RenderTreeNode = RenderEvent & { children: RenderTreeNode[]; totalDuration: number };
@@ -38,6 +52,7 @@ type TreeLayoutNode = {
 };
 
 const MAX_CHANGES = 5000;
+const MAX_USER_EVENTS = 1000;
 const OVERLAY_MARGIN = 16;
 const ACTION_WINDOW_MS = 3000;
 const TREE_GAP = 6;
@@ -48,11 +63,13 @@ const VIRTUAL_OVERSCAN = 6;
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 let sequence = 0;
+let eventSequence = 0;
 let renderFrame: number | null = null;
 let lastUserAction: UserAction | null = null;
 let removeActionListener: (() => void) | null = null;
 let overlayState: OverlayState = {
   batches: [],
+  userEvents: [],
   trackingEnabled: true,
   highlightEnabled: true,
 };
@@ -86,7 +103,8 @@ export function updateOverlay(events: RenderEvent[]): void {
 
 export function clearOverlayHistory(): void {
   sequence = 0;
-  overlayState = { ...overlayState, batches: [] };
+  eventSequence = 0;
+  overlayState = { ...overlayState, batches: [], userEvents: [] };
   scheduleRender();
 }
 
@@ -118,8 +136,9 @@ export function hideOverlay(): void {
   root = null;
   container?.remove();
   container = null;
-  overlayState = { batches: [], trackingEnabled: true, highlightEnabled: true };
+  overlayState = { batches: [], userEvents: [], trackingEnabled: true, highlightEnabled: true };
   sequence = 0;
+  eventSequence = 0;
   lastUserAction = null;
   removeActionListener?.();
   removeActionListener = null;
@@ -163,15 +182,37 @@ function ensureActionListener(): void {
       return;
     }
 
-    lastUserAction = {
+    const action = {
       label: getActionLabel(target),
       selector: getElementSelector(target),
       timestamp: Date.now(),
     };
+    lastUserAction = action;
+    addUserEvent('click', action.label, action.selector, action.timestamp);
+  }
+
+  function onFocus() {
+    addUserEvent('focus', 'window focus', 'window', Date.now());
+  }
+
+  function onBlur() {
+    addUserEvent('blur', 'window blur', 'window', Date.now());
   }
 
   document.addEventListener('click', onClick, true);
-  removeActionListener = () => document.removeEventListener('click', onClick, true);
+  window.addEventListener('focus', onFocus);
+  window.addEventListener('blur', onBlur);
+  removeActionListener = () => {
+    document.removeEventListener('click', onClick, true);
+    window.removeEventListener('focus', onFocus);
+    window.removeEventListener('blur', onBlur);
+  };
+}
+
+function addUserEvent(kind: UserEventKind, label: string, selector: string, timestamp: number): void {
+  const userEvent = { id: `event:${++eventSequence}`, sequence: eventSequence, kind, label, selector, timestamp, time: formatTime(timestamp) };
+  overlayState = { ...overlayState, userEvents: [userEvent, ...overlayState.userEvents].slice(0, MAX_USER_EVENTS) };
+  scheduleRender();
 }
 
 function consumeRecentUserAction(): UserAction | undefined {
@@ -184,8 +225,8 @@ function consumeRecentUserAction(): UserAction | undefined {
   return action;
 }
 
-function formatTime(): string {
-  return new Date().toLocaleTimeString([], { hour12: false, minute: '2-digit', second: '2-digit' });
+function formatTime(timestamp = Date.now()): string {
+  return new Date(timestamp).toLocaleTimeString([], { hour12: false, minute: '2-digit', second: '2-digit' });
 }
 
 function trimBatches(batches: ChangeBatch[]): ChangeBatch[] {
@@ -231,21 +272,27 @@ function getNextSize(size: OverlaySize): OverlaySize {
   return 's';
 }
 
-function Overlay({ batches, trackingEnabled, highlightEnabled, onTrackingChange, onHighlightChange }: OverlayState) {
+function Overlay({ batches, userEvents, trackingEnabled, highlightEnabled, onTrackingChange, onHighlightChange }: OverlayState) {
   const dragRef = useDraggableOverlay();
   const [expanded, setExpanded] = useState(false);
   const [size, setSize] = useState<OverlaySize>('m');
   const [showMounts, setShowMounts] = useState(true);
+  const [showExternalStoreRenders, setShowExternalStoreRenders] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scrollTop, setScrollTop] = useState(0);
-  const [selectedBatchId, setSelectedBatchId] = useState<number | null>(null);
+  const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
+  const [rangeAnchorId, setRangeAnchorId] = useState<string | null>(null);
+  const [rangeEndId, setRangeEndId] = useState<string | null>(null);
+  const [rangeCopyState, setRangeCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const rangeAnchorRef = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const [displayedBatches, setDisplayedBatches] = useState(batches);
   const isScrolledAwayFromTop = expanded && scrollTop > 8;
   const listBatches = expanded ? displayedBatches : batches;
+  const logItems = getLogItems(listBatches, userEvents);
   const rowVirtualizer = useVirtualizer({
-    count: expanded ? listBatches.length : Math.min(listBatches.length, 6),
+    count: expanded ? logItems.length : Math.min(logItems.length, 6),
     getScrollElement: () => expanded ? timelineRef.current : listRef.current,
     estimateSize: () => VIRTUAL_COMMIT_ESTIMATE,
     initialRect: { height: 680, width: 620 },
@@ -256,18 +303,45 @@ function Overlay({ batches, trackingEnabled, highlightEnabled, onTrackingChange,
     overscan: VIRTUAL_OVERSCAN,
   });
   const virtualItems = rowVirtualizer.getVirtualItems();
-  const visibleBatches = expanded ? virtualItems.map((item) => listBatches[item.index]) : listBatches.slice(0, 6);
-  const selectedBatch = selectedBatchId === null ? null : listBatches.find((batch) => batch.sequence === selectedBatchId) ?? null;
+  const visibleItems = expanded ? virtualItems.map((item) => logItems[item.index]) : logItems.slice(0, 6);
+  const selectedItem = selectedLogId === null ? null : logItems.find((item) => item.id === selectedLogId) ?? null;
+  const selectedBatch = selectedItem?.kind === 'commit' ? selectedItem.batch : null;
+  const selectedUserEvent = selectedItem?.kind === 'user-event' ? selectedItem.event : null;
+  const selectedRangeItems = getSelectedRangeItems(logItems, rangeAnchorId, rangeEndId);
 
   useEffect(() => {
     clampOverlayToViewport();
-  }, [batches.length, expanded, settingsOpen, selectedBatchId, size]);
+  }, [batches.length, expanded, settingsOpen, selectedLogId, size]);
 
   useEffect(() => {
     if (!isScrolledAwayFromTop) {
       setDisplayedBatches(batches);
     }
   }, [batches, isScrolledAwayFromTop]);
+
+  function selectLogItem(item: LogItem, event: ReactMouseEvent<HTMLButtonElement>) {
+    setSelectedLogId(item.id);
+    setRangeCopyState('idle');
+
+    if (event.shiftKey && rangeAnchorRef.current) {
+      setRangeAnchorId(rangeAnchorRef.current);
+      setRangeEndId(item.id);
+      return;
+    }
+
+    rangeAnchorRef.current = item.id;
+    setRangeAnchorId(item.id);
+    setRangeEndId(item.id);
+  }
+
+  async function copyRangeExport() {
+    try {
+      await navigator.clipboard.writeText(getRangeExport(selectedRangeItems, showExternalStoreRenders));
+      setRangeCopyState('copied');
+    } catch {
+      setRangeCopyState('failed');
+    }
+  }
 
   return (
     <section className={`react-lens-panel react-lens-size-${size} ${expanded ? 'react-lens-panel-expanded' : ''}`} aria-label="React Lens render causes">
@@ -284,7 +358,7 @@ function Overlay({ batches, trackingEnabled, highlightEnabled, onTrackingChange,
             setDisplayedBatches(batches);
             setExpanded(!expanded);
           }}>
-            {expanded ? 'compact' : `expand ${batches.length}`}
+            {expanded ? 'compact' : `expand ${logItems.length}`}
           </button>
           <button
             className={`react-lens-toggle ${trackingEnabled ? 'react-lens-toggle-on' : 'react-lens-toggle-off'}`}
@@ -311,10 +385,24 @@ function Overlay({ batches, trackingEnabled, highlightEnabled, onTrackingChange,
               {highlightEnabled ? 'on' : 'off'}
             </button>
           </label>
+          <label className="react-lens-setting-row">
+            <span>
+              <strong>External store renders</strong>
+              <small>Show noisy useSyncExternalStore snapshot updates</small>
+            </span>
+            <button
+              className={`react-lens-switch ${showExternalStoreRenders ? 'react-lens-switch-on' : ''}`}
+              type="button"
+              aria-pressed={showExternalStoreRenders}
+              onClick={() => setShowExternalStoreRenders(!showExternalStoreRenders)}
+            >
+              {showExternalStoreRenders ? 'on' : 'off'}
+            </button>
+          </label>
         </div>
       ) : null}
       <div ref={listRef} className="react-lens-list" onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}>
-        {listBatches.length === 0 ? (
+        {logItems.length === 0 ? (
           <div className="react-lens-empty">{trackingEnabled ? 'Waiting for React commit' : 'Tracking paused'}</div>
         ) : null}
         {expanded ? (
@@ -325,47 +413,63 @@ function Overlay({ batches, trackingEnabled, highlightEnabled, onTrackingChange,
                   <button className="react-lens-toolbar-button" type="button" onClick={() => setShowMounts(!showMounts)}>
                     {showMounts ? 'mount + rerender' : 'rerender only'}
                   </button>
+                  <button className="react-lens-toolbar-button" type="button" disabled={selectedRangeItems.length === 0} onClick={copyRangeExport}>
+                    {rangeCopyState === 'copied' ? 'Copied range' : rangeCopyState === 'failed' ? 'Copy failed' : `Copy range ${selectedRangeItems.length}`}
+                  </button>
                 </div>
                 <div className="react-lens-virtual-space" style={{ height: rowVirtualizer.getTotalSize() }}>
-                {visibleBatches.map((batch, index) => {
+                {visibleItems.map((item, index) => {
                   const virtualItem = virtualItems[index];
+                  const isSelected = selectedLogId === item.id;
+                  const isRangeSelected = selectedRangeItems.some((selected) => selected.id === item.id);
 
                   return (
                     <button
-                      className={`react-lens-row react-lens-commit-button ${selectedBatchId === batch.sequence ? 'react-lens-commit-selected' : ''}`}
+                      className={`react-lens-row react-lens-commit-button ${isSelected ? 'react-lens-commit-selected' : ''} ${isRangeSelected ? 'react-lens-range-selected' : ''}`}
                       data-index={virtualItem?.index}
-                      key={batch.sequence}
+                      key={item.id}
                       style={virtualItem ? { transform: `translateY(${virtualItem.start}px)` } : undefined}
                       type="button"
-                      onClick={() => setSelectedBatchId(batch.sequence)}
+                      onClick={(event) => selectLogItem(item, event)}
                     >
-                      <span className="react-lens-batch-title">Commit #{batch.sequence}</span>
-                      <span className="react-lens-count">{getVisibleChanges(batch, showMounts).length}</span>
-                      {batch.action ? <span className="react-lens-action-dot" title={`${batch.action.label} · ${batch.action.selector}`}>action</span> : null}
-                      <span className="react-lens-time">{batch.time}</span>
+                      {item.kind === 'commit' ? (
+                        <>
+                          <span className="react-lens-batch-title">Commit #{item.batch.sequence}</span>
+                          <span className="react-lens-count">{getVisibleChanges(item.batch, showMounts, showExternalStoreRenders).length}</span>
+                          {item.batch.action ? <span className="react-lens-action-dot" title={`${item.batch.action.label} · ${item.batch.action.selector}`}>action</span> : null}
+                        </>
+                      ) : (
+                        <>
+                          <span className="react-lens-batch-title">{item.event.label}</span>
+                          <span className="react-lens-action-dot">{item.event.kind}</span>
+                        </>
+                      )}
+                      <span className="react-lens-time">{item.time}</span>
                     </button>
                   );
                 })}
               </div>
             </div>
-            <CommitDetails batch={selectedBatch} showMounts={showMounts} />
+            <CommitDetails batch={selectedBatch} userEvent={selectedUserEvent} showMounts={showMounts} showExternalStoreRenders={showExternalStoreRenders} />
           </div>
         ) : (
           <>
-            {visibleBatches.map((batch) => (
-              <article className="react-lens-row" key={batch.sequence}>
+            {visibleItems.map((item) => (
+              <article className="react-lens-row" key={item.id}>
                 <div className="react-lens-batch-main">
-                  <span className="react-lens-batch-title">Commit #{batch.sequence}</span>
-                  <span className="react-lens-count">{batch.changes.length} components</span>
-                  <span className="react-lens-time">{batch.time}</span>
+                  <span className="react-lens-batch-title">{item.kind === 'commit' ? `Commit #${item.batch.sequence}` : item.event.label}</span>
+                  <span className="react-lens-count">{item.kind === 'commit' ? `${getBatchPreviewChanges(item.batch, showExternalStoreRenders).length} components` : item.event.kind}</span>
+                  <span className="react-lens-time">{item.time}</span>
                 </div>
-                <div className="react-lens-components">
-                  {batch.changes.slice(0, 4).map((change) => <ComponentMini change={change} key={`${batch.sequence}:${change.id}`} />)}
-                  {batch.changes.length > 4 ? <div className="react-lens-more-inline">+{batch.changes.length - 4} more components</div> : null}
-                </div>
+                {item.kind === 'commit' ? (
+                  <div className="react-lens-components">
+                    {getBatchPreviewChanges(item.batch, showExternalStoreRenders).slice(0, 4).map((change) => <ComponentMini change={change} key={`${item.batch.sequence}:${change.id}`} />)}
+                    {getBatchPreviewChanges(item.batch, showExternalStoreRenders).length > 4 ? <div className="react-lens-more-inline">+{getBatchPreviewChanges(item.batch, showExternalStoreRenders).length - 4} more components</div> : null}
+                  </div>
+                ) : null}
               </article>
             ))}
-            {listBatches.length > visibleBatches.length ? <div className="react-lens-more">+{listBatches.length - visibleBatches.length} older commits</div> : null}
+            {logItems.length > visibleItems.length ? <div className="react-lens-more">+{logItems.length - visibleItems.length} older {userEvents.length > 0 ? 'items' : 'commits'}</div> : null}
           </>
         )}
       </div>
@@ -380,13 +484,14 @@ function ComponentMini({ change }: { change: RenderEvent }) {
         <span className="react-lens-name" title={change.name}>{change.name}</span>
         <span className={`react-lens-cause react-lens-cause-${change.cause}`}>{change.cause}</span>
         {change.changedProps.slice(0, 2).map((prop) => <span className="react-lens-prop" key={prop}>{prop}</span>)}
+        {change.hookChanges?.slice(0, 2).map((hook) => <span className="react-lens-prop" key={`${hook.kind}:${hook.index}`}>{formatHookChangeLabel(hook)}</span>)}
         <span className="react-lens-count">seen x{change.renderCount}</span>
       </div>
     </div>
   );
 }
 
-function CommitDetails({ batch, showMounts }: { batch: ChangeBatch | null; showMounts: boolean }) {
+function CommitDetails({ batch, userEvent, showMounts, showExternalStoreRenders }: { batch: ChangeBatch | null; userEvent: UserEvent | null; showMounts: boolean; showExternalStoreRenders: boolean }) {
   const [selectedChangeId, setSelectedChangeId] = useState<string | null>(null);
   const [inspectorWidth, setInspectorWidth] = useState(260);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
@@ -397,17 +502,43 @@ function CommitDetails({ batch, showMounts }: { batch: ChangeBatch | null; showM
   }, [batch?.sequence]);
 
   useEffect(() => {
-    if (batch && selectedChangeId && !getVisibleChanges(batch, showMounts).some((change) => change.id === selectedChangeId)) {
+    if (batch && selectedChangeId && !getVisibleChanges(batch, showMounts, showExternalStoreRenders).some((change) => change.id === selectedChangeId)) {
       setSelectedChangeId(null);
     }
-  }, [batch, selectedChangeId, showMounts]);
+  }, [batch, selectedChangeId, showMounts, showExternalStoreRenders]);
+
+  if (userEvent) {
+    return (
+      <aside className="react-lens-detail-pane">
+        <div className="react-lens-detail-header">
+          <span>{userEvent.label}</span>
+          <span>{userEvent.time}</span>
+        </div>
+        <dl className="react-lens-node-facts react-lens-event-facts">
+          <div>
+            <dt>Event</dt>
+            <dd>{userEvent.kind}</dd>
+          </div>
+          <div>
+            <dt>Target</dt>
+            <dd title={userEvent.selector}>{userEvent.selector}</dd>
+          </div>
+          <div>
+            <dt>Timestamp</dt>
+            <dd>{userEvent.timestamp}</dd>
+          </div>
+        </dl>
+      </aside>
+    );
+  }
 
   if (!batch) {
     return <aside className="react-lens-detail-pane"><div className="react-lens-empty">Select a commit</div></aside>;
   }
 
-  const visibleChanges = getVisibleChanges(batch, showMounts);
+  const visibleChanges = getVisibleChanges(batch, showMounts, showExternalStoreRenders);
   const propsChanged = visibleChanges.filter((change) => change.cause === 'props-changed').length;
+  const hooksChanged = visibleChanges.filter((change) => change.cause === 'state-changed' || change.cause === 'external-store-changed').length;
   const initialRenders = visibleChanges.filter((change) => change.cause === 'initial-render').length;
   const parentRendered = visibleChanges.filter((change) => change.cause === 'parent-rendered').length;
   const changedPropCount = visibleChanges.reduce((sum, change) => sum + change.changedProps.length, 0);
@@ -466,6 +597,7 @@ function CommitDetails({ batch, showMounts }: { batch: ChangeBatch | null; showM
             <div className="react-lens-summary-grid">
               <TriageStat label="renders" value={visibleChanges.length} />
               <TriageStat label="prop changes" value={changedPropCount} />
+              <TriageStat label="hook changes" value={hooksChanged} />
               <TriageStat label="initial" value={initialRenders} />
               <TriageStat label="parent" value={parentRendered} />
             </div>
@@ -506,6 +638,12 @@ function CommitDetails({ batch, showMounts }: { batch: ChangeBatch | null; showM
 }
 
 function NodeInspector({ change, totalDuration }: { change: RenderEvent | null; totalDuration?: number }) {
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+
+  useEffect(() => {
+    setCopyState('idle');
+  }, [change?.id]);
+
   if (!change) {
     return (
       <aside className="react-lens-node-inspector">
@@ -514,16 +652,25 @@ function NodeInspector({ change, totalDuration }: { change: RenderEvent | null; 
     );
   }
 
+  const selectedChange = change;
   const origin = formatOrigin(change);
-  const trigger = change.cause === 'props-changed'
-    ? `${change.changedProps.length} prop${change.changedProps.length === 1 ? '' : 's'} changed`
-    : 'mounted / initial render';
+  const trigger = getTriggerLabel(change);
+
+  async function copyNodeExport() {
+    try {
+      await navigator.clipboard.writeText(getNodeExport(selectedChange, totalDuration));
+      setCopyState('copied');
+    } catch {
+      setCopyState('failed');
+    }
+  }
 
   return (
     <aside className="react-lens-node-inspector">
       <div className="react-lens-node-header">
         <span className="react-lens-section-title">Selected node</span>
         <strong title={change.name}>{change.name}</strong>
+        <button className="react-lens-toolbar-button" type="button" onClick={copyNodeExport}>{copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy node'}</button>
       </div>
       <dl className="react-lens-node-facts">
         <div>
@@ -567,6 +714,8 @@ function NodeInspector({ change, totalDuration }: { change: RenderEvent | null; 
       </dl>
       <div className="react-lens-section-title">Prop diff</div>
       {change.propChanges?.length ? <PropDiffs change={change} /> : <div className="react-lens-muted-block">No prop value diff captured.</div>}
+      <div className="react-lens-section-title">Hook diff</div>
+      {change.hookChanges?.length ? <HookDiffs change={change} /> : <div className="react-lens-muted-block">No hook value diff captured.</div>}
     </aside>
   );
 }
@@ -602,8 +751,32 @@ function PropDiffs({ change }: { change: RenderEvent }) {
   );
 }
 
+function HookDiffs({ change }: { change: RenderEvent }) {
+  const hookChanges = change.hookChanges ?? [];
+
+  if (hookChanges.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="react-lens-prop-diffs">
+      {hookChanges.slice(0, 4).map((hookChange) => (
+        <div className="react-lens-prop-diff" key={`${hookChange.kind}:${hookChange.index}`}>
+          <strong title={`raw hook #${hookChange.index}${hookChange.identity ? ` · ${hookChange.identity}` : ''}`}>{formatHookChangeLabel(hookChange)}</strong>
+          <code>{formatPropValue(hookChange.previous)}</code>
+          <span>-&gt;</span>
+          <code>{formatPropValue(hookChange.current)}</code>
+        </div>
+      ))}
+      {hookChanges.length > 4 ? <span className="react-lens-muted">+{hookChanges.length - 4} hooks</span> : null}
+    </div>
+  );
+}
+
 function getCommitExport(batch: ChangeBatch, visibleChanges: RenderEvent[], renderTrees: RenderTreeNode[]): string {
   const propsChanged = visibleChanges.filter((change) => change.cause === 'props-changed').length;
+  const stateChanged = visibleChanges.filter((change) => change.cause === 'state-changed').length;
+  const externalStoreChanged = visibleChanges.filter((change) => change.cause === 'external-store-changed').length;
   const initialRenders = visibleChanges.filter((change) => change.cause === 'initial-render').length;
   const parentRendered = visibleChanges.filter((change) => change.cause === 'parent-rendered').length;
 
@@ -617,6 +790,8 @@ function getCommitExport(batch: ChangeBatch, visibleChanges: RenderEvent[], rend
       summary: {
         components: visibleChanges.length,
         propChangeComponents: propsChanged,
+        stateChangeComponents: stateChanged,
+        externalStoreChangeComponents: externalStoreChanged,
         initialRenderComponents: initialRenders,
         parentRenderedComponents: parentRendered,
         changedProps: visibleChanges.reduce((sum, change) => sum + change.changedProps.length, 0),
@@ -641,12 +816,131 @@ function getCommitExport(batch: ChangeBatch, visibleChanges: RenderEvent[], rend
         previous: formatPropValue(propChange.previous),
         current: formatPropValue(propChange.current),
       })) ?? [],
+      hookChanges: change.hookChanges?.map((hookChange) => ({
+        index: hookChange.index,
+        kindIndex: hookChange.kindIndex,
+        kind: hookChange.kind,
+        hookType: hookChange.hookType ?? null,
+        source: hookChange.source ?? null,
+        identity: hookChange.identity ?? null,
+        previous: formatPropValue(hookChange.previous),
+        current: formatPropValue(hookChange.current),
+      })) ?? [],
     })),
   }, null, 2);
 }
 
-function getVisibleChanges(batch: ChangeBatch, _showMounts: boolean): RenderEvent[] {
-  return batch.changes.filter((change) => change.cause === 'props-changed');
+function getNodeExport(change: RenderEvent, totalDuration: number | undefined): string {
+  return JSON.stringify({
+    tool: 'react-lens',
+    component: getComponentExport(change, totalDuration),
+  }, null, 2);
+}
+
+function getComponentExport(change: RenderEvent, totalDuration: number | undefined) {
+  return {
+    id: change.id,
+    name: change.name,
+    cause: change.cause,
+    sessionRenderCount: change.renderCount,
+    selfDurationMs: change.actualDuration ?? null,
+    totalDurationMs: totalDuration ?? change.actualDuration ?? null,
+    depth: change.depth,
+    parentId: change.parentId,
+    ownerStack: change.ownerStack,
+    source: change.source ?? null,
+    domSelector: change.domSelector ?? null,
+    domRect: change.domRect ?? null,
+    changedProps: change.changedProps,
+    propChanges: change.propChanges?.map((propChange) => ({
+      name: propChange.name,
+      previous: formatPropValue(propChange.previous),
+      current: formatPropValue(propChange.current),
+    })) ?? [],
+    hookChanges: change.hookChanges?.map((hookChange) => ({
+      index: hookChange.index,
+      kindIndex: hookChange.kindIndex,
+      kind: hookChange.kind,
+      hookType: hookChange.hookType ?? null,
+      source: hookChange.source ?? null,
+      identity: hookChange.identity ?? null,
+      previous: formatPropValue(hookChange.previous),
+      current: formatPropValue(hookChange.current),
+    })) ?? [],
+  };
+}
+
+function getVisibleChanges(batch: ChangeBatch, _showMounts: boolean, showExternalStoreRenders: boolean): RenderEvent[] {
+  return batch.changes.filter((change) => change.cause === 'props-changed' || change.cause === 'state-changed' || (showExternalStoreRenders && change.cause === 'external-store-changed'));
+}
+
+function getBatchPreviewChanges(batch: ChangeBatch, showExternalStoreRenders: boolean): RenderEvent[] {
+  return batch.changes.filter((change) => showExternalStoreRenders || change.cause !== 'external-store-changed');
+}
+
+function getLogItems(batches: ChangeBatch[], userEvents: UserEvent[]): LogItem[] {
+  return [
+    ...batches.map((batch) => ({ id: `commit:${batch.sequence}`, kind: 'commit' as const, timestamp: batch.timestamp, time: batch.time, batch })),
+    ...userEvents.map((event) => ({ id: event.id, kind: 'user-event' as const, timestamp: event.timestamp, time: event.time, event })),
+  ].sort((a, b) => b.timestamp - a.timestamp || getLogItemSequence(b) - getLogItemSequence(a));
+}
+
+function getLogItemSequence(item: LogItem): number {
+  return item.kind === 'commit' ? item.batch.sequence : item.event.sequence;
+}
+
+function getSelectedRangeItems(items: LogItem[], startId: string | null, endId: string | null): LogItem[] {
+  if (!startId || !endId) {
+    return [];
+  }
+
+  const startIndex = items.findIndex((item) => item.id === startId);
+  const endIndex = items.findIndex((item) => item.id === endId);
+
+  if (startIndex === -1 || endIndex === -1) {
+    return [];
+  }
+
+  const from = Math.min(startIndex, endIndex);
+  const to = Math.max(startIndex, endIndex);
+  return items.slice(from, to + 1);
+}
+
+function getRangeExport(items: LogItem[], showExternalStoreRenders: boolean): string {
+  return JSON.stringify({
+    tool: 'react-lens',
+    range: {
+      itemCount: items.length,
+      startTimestamp: items.at(-1)?.timestamp ?? null,
+      endTimestamp: items[0]?.timestamp ?? null,
+    },
+    items: [...items].reverse().map((item) => getLogItemExport(item, showExternalStoreRenders)),
+  }, null, 2);
+}
+
+function getLogItemExport(item: LogItem, showExternalStoreRenders: boolean) {
+  if (item.kind === 'user-event') {
+    return {
+      type: 'user-event',
+      id: item.id,
+      kind: item.event.kind,
+      label: item.event.label,
+      selector: item.event.selector,
+      time: item.event.time,
+      timestamp: item.event.timestamp,
+    };
+  }
+
+  const changes = getBatchPreviewChanges(item.batch, showExternalStoreRenders);
+  return {
+    type: 'commit',
+    id: item.id,
+    sequence: item.batch.sequence,
+    time: item.batch.time,
+    timestamp: item.batch.timestamp,
+    action: item.batch.action ?? null,
+    components: changes.map((change) => getComponentExport(change, change.actualDuration)),
+  };
 }
 
 function getRenderTrees(changes: RenderEvent[]): RenderTreeNode[] {
@@ -751,11 +1045,42 @@ function formatCauseShort(cause: RenderEvent['cause']): string {
     return 'props';
   }
 
+  if (cause === 'state-changed') {
+    return 'state';
+  }
+
+  if (cause === 'external-store-changed') {
+    return 'store';
+  }
+
   if (cause === 'parent-rendered') {
     return 'parent';
   }
 
   return 'initial';
+}
+
+function getTriggerLabel(change: RenderEvent): string {
+  if (change.cause === 'props-changed') {
+    return `${change.changedProps.length} prop${change.changedProps.length === 1 ? '' : 's'} changed`;
+  }
+
+  if (change.cause === 'state-changed') {
+    return `${change.hookChanges?.length ?? 0} state hook${change.hookChanges?.length === 1 ? '' : 's'} changed`;
+  }
+
+  if (change.cause === 'external-store-changed') {
+    return `${change.hookChanges?.length ?? 0} external store hook${change.hookChanges?.length === 1 ? '' : 's'} changed`;
+  }
+
+  return 'mounted / initial render';
+}
+
+function formatHookChangeLabel(hookChange: NonNullable<RenderEvent['hookChanges']>[number]): string {
+  const kind = hookChange.kind === 'external-store' ? 'external store' : 'state';
+  const type = hookChange.hookType ? ` (${hookChange.hookType})` : '';
+  const source = hookChange.source && hookChange.source !== 'getSnapshot' ? ` · ${hookChange.source}` : '';
+  return `${kind} #${hookChange.kindIndex}${type}${source}`;
 }
 
 function formatPropValue(value: unknown): string {
@@ -1158,6 +1483,11 @@ const styles = `
   cursor: pointer;
 }
 
+.react-lens-toolbar-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
 .react-lens-commit-button {
   display: flex;
   gap: 8px;
@@ -1201,6 +1531,10 @@ const styles = `
 .react-lens-commit-button:hover,
 .react-lens-commit-selected {
   background: rgba(94, 234, 212, 0.08);
+}
+
+.react-lens-range-selected {
+  box-shadow: inset 3px 0 0 rgba(94, 234, 212, 0.72);
 }
 
 .react-lens-detail-pane {

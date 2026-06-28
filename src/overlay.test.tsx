@@ -180,6 +180,62 @@ describe('overlay', () => {
     await waitFor(() => expect(document.querySelector('.react-lens-detail-pane')?.textContent).toContain('click Run task'));
   });
 
+  it('shows click, focus, and blur as timeline items', async () => {
+    const button = document.createElement('button');
+    button.textContent = 'Open menu';
+    document.body.appendChild(button);
+    showOverlay({ trackingEnabled: true, highlightEnabled: true });
+
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+
+    await waitFor(() => expect(document.body.textContent).toContain('click Open menu'));
+    expect(document.body.textContent).toContain('window blur');
+    expect(document.body.textContent).toContain('window focus');
+
+    clickToggle('expand');
+    await waitFor(() => expect(document.querySelectorAll('.react-lens-commit-button').length).toBeGreaterThanOrEqual(3));
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.react-lens-commit-button'))
+      .find((row) => row.textContent?.includes('click Open menu'))!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+    await waitFor(() => expect(document.querySelector('.react-lens-detail-pane')?.textContent).toContain('Event'));
+    expect(document.querySelector('.react-lens-detail-pane')?.textContent).toContain('button');
+  });
+
+  it('exports a selected timeline range', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    const button = document.createElement('button');
+    button.textContent = 'Save';
+    document.body.appendChild(button);
+    showOverlay({ trackingEnabled: true, highlightEnabled: true });
+
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    updateOverlay([
+      { id: 'AfterSave:0', name: 'AfterSave', props: {}, depth: 0, parentId: null, ownerStack: [], changedProps: ['value'], cause: 'props-changed', renderCount: 2 },
+    ]);
+
+    await waitFor(() => expect(document.body.textContent).toContain('AfterSave'));
+    clickToggle('expand');
+    await waitFor(() => expect(document.querySelectorAll('.react-lens-commit-button').length).toBeGreaterThanOrEqual(2));
+    const rows = Array.from(document.querySelectorAll<HTMLButtonElement>('.react-lens-commit-button'));
+    rows[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    rows[rows.length - 1]!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    await waitFor(() => expect(document.body.textContent).toContain(`Copy range ${rows.length}`));
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.react-lens-toolbar-button'))
+      .find((row) => row.textContent?.startsWith('Copy range'))!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    const exported = JSON.parse(writeText.mock.calls[0]![0]);
+    expect(exported.tool).toBe('react-lens');
+    expect(exported.items.map((item: { type: string }) => item.type)).toContain('user-event');
+    expect(exported.items.map((item: { type: string }) => item.type)).toContain('commit');
+    expect(JSON.stringify(exported)).toContain('AfterSave');
+  });
+
   it('cycles overlay size presets', async () => {
     showOverlay({ trackingEnabled: true, highlightEnabled: true });
 
@@ -328,6 +384,46 @@ describe('overlay', () => {
     expect(exported.tool).toBe('react-lens');
     expect(exported.components[0].name).toBe('Exported');
     expect(exported.components[0].propChanges[0]).toEqual({ name: 'value', previous: '1', current: '2' });
+  });
+
+  it('copies selected node export for LLM analysis', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    showOverlay({ trackingEnabled: true, highlightEnabled: true });
+    updateOverlay([
+      {
+        id: 'NodeExport:0',
+        name: 'NodeExport',
+        props: {},
+        actualDuration: 1.5,
+        depth: 0,
+        parentId: null,
+        ownerStack: ['App'],
+        changedProps: ['value'],
+        propChanges: [{ name: 'value', previous: 1, current: 2 }],
+        hookChanges: [{ index: 0, kindIndex: 1, kind: 'state', hookType: 'State', previous: 1, current: 2 }],
+        cause: 'state-changed',
+        renderCount: 5,
+      },
+    ]);
+
+    await waitFor(() => expect(document.body.textContent).toContain('NodeExport'));
+    clickToggle('expand');
+    await waitFor(() => expect(document.querySelector('.react-lens-commit-button')).not.toBeNull());
+    document.querySelector('.react-lens-commit-button')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await waitFor(() => expect(document.querySelector('.react-lens-flame-row')).not.toBeNull());
+    document.querySelector('.react-lens-flame-row')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await waitFor(() => expect(document.body.textContent).toContain('Copy node'));
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.react-lens-toolbar-button'))
+      .find((button) => button.textContent === 'Copy node')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    const exported = JSON.parse(writeText.mock.calls[0]![0]);
+    expect(exported.tool).toBe('react-lens');
+    expect(exported.components).toBeUndefined();
+    expect(exported.component.name).toBe('NodeExport');
+    expect(exported.component.hookChanges[0]).toMatchObject({ kind: 'state', hookType: 'State', previous: '1', current: '2' });
   });
 
   it('resizes the selected node pane with the divider', async () => {

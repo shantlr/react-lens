@@ -1,19 +1,35 @@
-import type { ComponentSnapshot } from './types';
+import type { ComponentSnapshot, HookKind } from './types';
 
 type FiberLike = {
   type?: unknown;
   elementType?: unknown;
   memoizedProps?: unknown;
+  memoizedState?: HookLike | null;
   stateNode?: unknown;
   alternate?: FiberLike | null;
   flags?: number;
   subtreeFlags?: number;
   actualDuration?: number;
+  _debugHookTypes?: string[] | null;
   _debugSource?: ComponentSourceLike | null;
   _debugOwner?: FiberLike | null;
   child?: FiberLike | null;
   sibling?: FiberLike | null;
 };
+
+type HookLike = {
+  memoizedState?: unknown;
+  queue?: unknown;
+  next?: HookLike | null;
+};
+
+type HookQueueLike = {
+  dispatch?: unknown;
+  getSnapshot?: unknown;
+};
+
+const hookIdentityIds = new WeakMap<object, number>();
+let nextHookIdentityId = 1;
 
 type ComponentSourceLike = {
   fileName?: string;
@@ -48,16 +64,11 @@ export function collectRenderedFiberSnapshot(root: unknown): FiberCollection {
     let currentFiber = fiber;
 
     while (currentFiber) {
-      if (!shouldVisitFiber(currentFiber)) {
-        currentFiber = currentFiber.sibling ?? null;
-        continue;
-      }
-
       const name = getComponentName(currentFiber);
       let nextParentId = parentId;
       let nextDepth = depth;
 
-      if (name) {
+      if (name && shouldCollectFiber(currentFiber)) {
         const domElement = findNearestDomElement(currentFiber.child);
 
         if (domElement?.closest('#react-lens-root')) {
@@ -71,6 +82,7 @@ export function collectRenderedFiberSnapshot(root: unknown): FiberCollection {
           id,
           name,
           props: toProps(currentFiber.memoizedProps),
+          ...getHookChangesProp(currentFiber),
           depth,
           parentId,
           ...(typeof currentFiber.actualDuration === 'number' ? { actualDuration: currentFiber.actualDuration } : {}),
@@ -92,6 +104,99 @@ export function collectRenderedFiberSnapshot(root: unknown): FiberCollection {
   return { snapshots, skippedLensRoot: false };
 }
 
+function getHookChangesProp(fiber: FiberLike): Pick<ComponentSnapshot, 'hookChanges'> {
+  const hookChanges = getHookChanges(fiber.alternate?.memoizedState ?? null, fiber.memoizedState ?? null, fiber._debugHookTypes ?? []);
+  return hookChanges.length > 0 ? { hookChanges } : {};
+}
+
+function getHookChanges(previous: HookLike | null, current: HookLike | null, hookTypes: string[]): NonNullable<ComponentSnapshot['hookChanges']> {
+  const changes: NonNullable<ComponentSnapshot['hookChanges']> = [];
+  let previousHook = previous;
+  let currentHook = current;
+  let index = 0;
+  const kindCounts: Partial<Record<HookKind, number>> = {};
+
+  while (previousHook && currentHook) {
+    const hookType = hookTypes[index];
+    const kind = getHookKind(currentHook, hookType, hookTypes.length > 0);
+
+    if (kind) {
+      kindCounts[kind] = (kindCounts[kind] ?? 0) + 1;
+    }
+
+    if (kind && !Object.is(previousHook.memoizedState, currentHook.memoizedState)) {
+      changes.push({
+        index,
+        kindIndex: kindCounts[kind] ?? 1,
+        kind,
+        ...(hookType ? { hookType } : {}),
+        ...getHookMetadata(currentHook),
+        previous: previousHook.memoizedState,
+        current: currentHook.memoizedState,
+      });
+    }
+
+    previousHook = previousHook.next ?? null;
+    currentHook = currentHook.next ?? null;
+    index += 1;
+  }
+
+  return changes;
+}
+
+function getHookMetadata(hook: HookLike): Pick<NonNullable<ComponentSnapshot['hookChanges']>[number], 'source' | 'identity'> {
+  const queue = hook.queue as HookQueueLike | null | undefined;
+
+  if (typeof queue?.getSnapshot !== 'function') {
+    return {};
+  }
+
+  return {
+    source: queue.getSnapshot.name || 'getSnapshot',
+    identity: getHookIdentity(queue.getSnapshot),
+  };
+}
+
+function getHookIdentity(value: object): string {
+  const current = hookIdentityIds.get(value);
+
+  if (current) {
+    return `store:${current}`;
+  }
+
+  const next = nextHookIdentityId;
+  nextHookIdentityId += 1;
+  hookIdentityIds.set(value, next);
+  return `store:${next}`;
+}
+
+function getHookKind(hook: HookLike, hookType: string | undefined, hasHookTypes: boolean): HookKind | null {
+  const queue = hook.queue as HookQueueLike | null | undefined;
+  const normalizedHookType = normalizeHookType(hookType);
+
+  if (typeof queue?.getSnapshot === 'function') {
+    return normalizedHookType === 'sync-external-store' ? 'external-store' : null;
+  }
+
+  if (typeof queue?.dispatch === 'function') {
+    if (hasHookTypes && normalizedHookType && normalizedHookType !== 'state' && normalizedHookType !== 'reducer') {
+      return null;
+    }
+
+    return 'state';
+  }
+
+  return null;
+}
+
+function normalizeHookType(hookType: string | undefined): string | null {
+  if (!hookType) {
+    return null;
+  }
+
+  return hookType.replace(/^use/i, '').replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+}
+
 function getStoredRect(element: Element): ComponentSnapshot['domRect'] {
   const rect = element.getBoundingClientRect();
   return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, x: rect.left, y: rect.top, width: rect.width, height: rect.height };
@@ -101,12 +206,12 @@ export function findNearestDomElementFromFiber(fiber: unknown): Element | undefi
   return findNearestDomElement((fiber as FiberLike | null | undefined)?.child);
 }
 
-function shouldVisitFiber(fiber: FiberLike): boolean {
+function shouldCollectFiber(fiber: FiberLike): boolean {
   if (!fiber.alternate) {
     return true;
   }
 
-  return Boolean(fiber.flags || fiber.subtreeFlags || fiber.actualDuration);
+  return Boolean(fiber.flags);
 }
 
 function getOwnerStack(fiber: FiberLike): string[] {
